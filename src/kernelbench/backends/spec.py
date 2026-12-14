@@ -191,16 +191,57 @@ class AscendCTilingField:
 
 
 @dataclass(frozen=True)
+class MatmulTiling:
+    """Opt-in 2D ND FP32 GEMM. Input indices always refer to the declared ABI."""
+
+    a: int
+    b: int
+    transpose_a: bool = False
+    transpose_b: bool = False
+    bias: int | None = None
+    mode: Literal["cube", "mix"] = "cube"
+
+    @classmethod
+    def parse(cls, raw: Any, spec: "AscendCSpec") -> "MatmulTiling":
+        if not isinstance(raw, dict) or not {"a", "b"} <= raw.keys():
+            raise SpecValidationError("matmul requires input indices a and b")
+        if raw.keys() - {"a", "b", "transpose_a", "transpose_b", "bias", "mode"}:
+            raise SpecValidationError("unknown matmul option")
+        mm = cls(**raw)
+        if type(mm.transpose_a) is not bool or type(mm.transpose_b) is not bool:
+            raise SpecValidationError("matmul transpose flags must be bool")
+        if mm.mode not in ("cube", "mix"):
+            raise SpecValidationError("matmul mode must be cube or mix")
+        if len(spec.outputs) != 1:
+            raise SpecValidationError("matmul requires one output")
+
+        def check_tensor(item, rank, name):
+            if item.get("dtype", "float32") != "float32" or len(item.get("shape", [])) != rank:
+                raise SpecValidationError(f"matmul {name} must be rank {rank} float32")
+
+        for name, idx, rank in (("a", mm.a, 2), ("b", mm.b, 2), ("bias", mm.bias, 1)):
+            if name == "bias" and idx is None:
+                continue
+            if type(idx) is not int or not 0 <= idx < len(spec.inputs):
+                raise SpecValidationError(f"matmul {name} input index out of range")
+            check_tensor(spec.inputs[idx], rank, name)
+        check_tensor(spec.outputs[0], 2, "output")
+        return mm
+
+
+@dataclass(frozen=True)
 class AscendCTilingSpec:
     fields: tuple[AscendCTilingField, ...]
     block_dim: str
     workspace: str
+    matmul: MatmulTiling | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "fields": [asdict(item) for item in self.fields],
             "block_dim": self.block_dim,
             "workspace": self.workspace,
+            **({"matmul": asdict(self.matmul)} if self.matmul is not None else {}),
         }
 
 
@@ -371,7 +412,12 @@ class AscendCSpec:
         workspace = _literal_expr(value.get("workspace", self.workspace))
         _parse_expression(block_dim, len(self.inputs), set(self.attribute_names))
         _parse_expression(workspace, len(self.inputs), set(self.attribute_names))
-        return AscendCTilingSpec(tuple(fields), block_dim, workspace)
+        matmul = None
+        if "matmul" in value:
+            if "cube" in names:
+                raise SpecValidationError("tiling.cube is reserved for TCubeTiling")
+            matmul = MatmulTiling.parse(value["matmul"], self)
+        return AscendCTilingSpec(tuple(fields), block_dim, workspace, matmul)
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()

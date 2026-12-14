@@ -8,10 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import SpecValidationError
+from .matmul import MATMUL_HELPER, render_matmul_setup
 from .spec import AscendCSpec, AscendCTilingSpec
 
 
-TEMPLATE_VERSION = "cann-9.0.1-v5"
+TEMPLATE_VERSION = "cann-9.0.1-v6-matmul"
 
 
 def _snake(value: str) -> str:
@@ -64,9 +65,13 @@ def _render_tiling_header(names: GeneratedNames, tiling: AscendCTilingSpec) -> s
     fields = "\n".join(
         f"    TILING_DATA_FIELD_DEF({item.c_type}, {item.name});" for item in tiling.fields
     )
+    extra_header = ""
+    if tiling.matmul is not None:
+        extra_header = '#include "tiling/matrix/matmul_tilingdata.h"\n'
+        fields = "    TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, cube);\n" + fields
     return f'''#pragma once
 #include "register/tilingdata_base.h"
-
+{extra_header}
 namespace optiling {{
 BEGIN_TILING_DATA_DEF({names.tiling_class})
 {fields}
@@ -154,23 +159,32 @@ def _render_host(
         for item in tiling.fields
     )
     registration = _render_registration(spec, names)
+    workspace = spec.compile_expression(tiling.workspace, "tiling")
+    setup = "    context->SetBlockDim(block_dim);"
+    set_workspace = f"    context->GetWorkspaceSizes(1)[0] = static_cast<size_t>({workspace});"
+    helper = ""
+    if tiling.matmul is not None:
+        helper = MATMUL_HELPER
+        setup = f"    const uint64_t user_bytes = static_cast<uint64_t>({workspace});"
+        setup += render_matmul_setup(tiling.matmul)
+        set_workspace = ""
     return f'''#include "{names.op_file}_tiling.h"
 #include "register/op_def_registry.h"
 #include <algorithm>
 #include <cstdint>
-
+{helper}
 namespace optiling {{
 static ge::graphStatus TilingFunc(gert::TilingContext* context) {{
     if (context == nullptr) return ge::GRAPH_FAILED;
     {names.tiling_class} tiling;
     const uint32_t block_dim = static_cast<uint32_t>({spec.compile_expression(tiling.block_dim, 'tiling')});
     if (block_dim == 0) return ge::GRAPH_FAILED;
-    context->SetBlockDim(block_dim);
+{setup}
 {field_setters}
     tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-    context->GetWorkspaceSizes(1)[0] = static_cast<size_t>({spec.compile_expression(tiling.workspace, 'tiling')});
+{set_workspace}
     return ge::GRAPH_SUCCESS;
 }}
 }}  // namespace optiling

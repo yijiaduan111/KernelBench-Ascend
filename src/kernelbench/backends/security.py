@@ -93,9 +93,13 @@ def validate_candidate_source(source: str) -> AscendCSpec:
         kernel_source = str(ast.literal_eval(kernel_assign))
     except Exception as exc:
         raise StaticRejectionError("ASCENDC_KERNEL_SOURCE must be a literal string") from exc
-    includes = [line.strip() for line in kernel_source.splitlines() if line.strip().startswith("#include")]
-    if includes != ['#include "kernel_operator.h"']:
-        raise StaticRejectionError("only #include \\\"kernel_operator.h\\\" is allowed in Ascend C source")
+    directives = _strip_c_comments(kernel_source.replace("\\\n", ""))
+    includes = re.findall(r"(?m)^[ \t]*#[ \t]*include(?:_next)?\b[^\n]*", directives)
+    includes = [line.strip() for line in includes]
+    required = '#include "kernel_operator.h"'
+    matmul_header = '#include "lib/matmul_intf.h"'
+    if includes not in ([required], [required, matmul_header]):
+        raise StaticRejectionError(f"expected {required} optionally followed by {matmul_header}")
     if re.search(r"\b(?:system|popen|fopen|socket|connect|fork|execv|execve|dlopen|getenv|syscall)\s*\(", kernel_source):
         raise StaticRejectionError("forbidden host/process operation in Ascend C source")
 
@@ -126,7 +130,17 @@ def validate_candidate_source(source: str) -> AscendCSpec:
         raise StaticRejectionError("Ascend C entrypoint must load generated tiling data")
     # Validate the complete structured tiling contract before any files are
     # generated or any candidate Python is executed.
-    extract_literal_tiling(source, spec)
+    tiling = extract_literal_tiling(source, spec)
+    if tiling.matmul is not None:
+        if matmul_header not in includes:
+            raise StaticRejectionError("matmul tiling requires lib/matmul_intf.h")
+        cube_only = re.search(r"(?m)^\s*#\s*define\s+ASCENDC_CUBE_ONLY\b", directives)
+        if tiling.matmul.mode == "cube" and not cube_only:
+            raise StaticRejectionError("cube mode requires ASCENDC_CUBE_ONLY before the Matmul header")
+        if cube_only and cube_only.start() > directives.index(matmul_header):
+            raise StaticRejectionError("ASCENDC_CUBE_ONLY must be defined before the Matmul header")
+    elif matmul_header in includes:
+        raise StaticRejectionError("lib/matmul_intf.h requires explicit matmul tiling")
     # The device source may define the entrypoint, but the Python candidate
     # must also invoke the generated binding.  Remove the raw C string before
     # checking so a C declaration cannot satisfy this requirement.
